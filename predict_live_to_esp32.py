@@ -10,20 +10,31 @@ except ImportError:
 
 import requests  # pip install requests
 
-from models import build_command_model  # change if your file name differs
+# -----------------------
+# Imports (models.py or model_defs.py)
+# -----------------------
+try:
+    from model_defs import build_command_model, build_binary_model
+except Exception:
+    from models import build_command_model, build_binary_model
+
 
 # =======================
 # ESP32 Settings
 # =======================
-ESP32_IP = "http://192.168.86.26"   # <-- CHANGE THIS to what Serial Monitor prints
-ESP32_PATH = "/command"             # your Arduino uses server.on("/command", ...)
+ESP32_IP = "http://192.168.86.26"   # <<< CHANGE to your ESP32 IP
+ESP32_PATH = "/command"
 REQUEST_TIMEOUT_SEC = 2.0
 
 # =======================
-# Model / labels
+# Weights
 # =======================
 CMD_WEIGHTS = "speech_command.weights.h5"
+BIN_WEIGHTS = "binary_audio_command.weights.h5"
 
+# =======================
+# Labels / command mapping
+# =======================
 LABELS = [
     "Background Noise",
     "Dhruv_down",
@@ -32,7 +43,6 @@ LABELS = [
     "Dhruv_right",
 ]
 
-# Send exactly what Arduino expects in lastCommand
 MODEL_TO_ESP32_CMD = {
     "Dhruv_go": "Dhruv_go",
     "Dhruv_down": "Dhruv_down",
@@ -40,7 +50,6 @@ MODEL_TO_ESP32_CMD = {
     "Dhruv_right": "Dhruv_right",
 }
 
-# Also print simple word (optional)
 MODEL_TO_SIMPLE = {
     "Dhruv_go": "go",
     "Dhruv_down": "down",
@@ -49,19 +58,23 @@ MODEL_TO_SIMPLE = {
 }
 
 # =======================
-# Audio / preprocessing (MODE C)
+# Audio / preprocessing
 # =======================
 TARGET_SR = 48000
 DURATION = 1.0
 
 FRAME_LENGTH = 255
 FRAME_STEP = 128
-TARGET_LEN = int(TARGET_SR * DURATION)
 
-# Silence gate (skip inference if too quiet)
+CMD_LEN = TARGET_SR       # 1 second
+BIN_LEN = 15999           # ~0.333 sec (124 frames)
+
+# =======================
+# Thresholds / gates
+# =======================
 RMS_SILENCE_THRESHOLD = 0.01
-
-# Cooldown to avoid spamming robot
+SPEAKER_THRESHOLD = 0.8       # binary "is Dhruv?"
+COMMAND_THRESHOLD = 0.8        # 🔒 NEW: command confidence
 COOLDOWN_SEC = 0.8
 
 def softmax_np(x):
@@ -95,22 +108,41 @@ def record_1s(device=None):
 def resample_to_target(x, sr):
     if sr == TARGET_SR:
         return x.astype(np.float32)
-
     if resample_poly is None:
         raise RuntimeError("Need scipy for resampling: pip install scipy")
-
     print(f"🔁 Resampling {sr} Hz → {TARGET_SR} Hz")
     return resample_poly(x, TARGET_SR, sr).astype(np.float32)
 
-def make_spectrogram_mode_c(wave_48k):
-    """MODE C: raw STFT magnitude only (matches your trained model)."""
-    wave_48k = pad_or_trim(wave_48k, TARGET_LEN)
+def make_spec_mode_c(wave_48k, target_len):
+    wave_48k = pad_or_trim(wave_48k, target_len)
     wf = tf.convert_to_tensor(wave_48k, dtype=tf.float32)
-
     spec = tf.signal.stft(wf, frame_length=FRAME_LENGTH, frame_step=FRAME_STEP)
-    spec = tf.abs(spec)               # (374,129) raw magnitude
-    spec = spec[..., tf.newaxis]      # (374,129,1)
+    spec = tf.abs(spec)
+    spec = spec[..., tf.newaxis]
     return spec
+
+def speaker_score_from_1s(binary_model, wave_48k_1s):
+    wave_48k_1s = pad_or_trim(wave_48k_1s, CMD_LEN)
+    starts = [0, (CMD_LEN - BIN_LEN) // 2, CMD_LEN - BIN_LEN]
+    scores = []
+
+    for s in starts:
+        chunk = wave_48k_1s[s:s + BIN_LEN]
+        spec = make_spec_mode_c(chunk, BIN_LEN)
+        X = spec[tf.newaxis, ...]
+        score = float(binary_model.predict(X, verbose=0)[0][0])
+        scores.append(score)
+
+    return max(scores), scores
+
+def predict_command(command_model, wave_48k_1s):
+    wave_48k_1s = pad_or_trim(wave_48k_1s, CMD_LEN)
+    spec = make_spec_mode_c(wave_48k_1s, CMD_LEN)
+    X = spec[tf.newaxis, ...]
+    logits = command_model.predict(X, verbose=0)[0]
+    probs = softmax_np(logits)
+    best = int(np.argmax(probs))
+    return best, float(probs[best]), probs
 
 def send_to_esp32(cmd: str):
     url = f"{ESP32_IP}{ESP32_PATH}"
@@ -121,14 +153,15 @@ def send_to_esp32(cmd: str):
         return False, str(e)
 
 def main():
-    print("📦 Building model...")
-    model = build_command_model()
+    print("📦 Building models...")
+    command_model = build_command_model()
+    binary_model = build_binary_model()
 
     print("📥 Loading weights...")
-    model.load_weights(CMD_WEIGHTS)
-    print("✅ Model ready.\n")
+    command_model.load_weights(CMD_WEIGHTS)
+    binary_model.load_weights(BIN_WEIGHTS)
+    print("✅ Models ready.\n")
 
-    # Choose mic device (optional)
     list_input_devices()
     device = None
     choice = input("Use a specific mic device index? (press ENTER for default): ").strip()
@@ -140,7 +173,7 @@ def main():
             device = None
 
     print("\n🔗 ESP32 target:", f"{ESP32_IP}{ESP32_PATH}")
-    print("Press ENTER to record 1 second and send command (Ctrl+C to quit).")
+    print("Press ENTER to record 1 second. Ctrl+C to quit.")
 
     last_sent_time = 0.0
 
@@ -148,41 +181,42 @@ def main():
         input("\n▶ ENTER to record...")
 
         audio, sr = record_1s(device=device)
-
-        absmax = float(np.max(np.abs(audio)))
         rms = float(np.sqrt(np.mean(audio**2) + 1e-12))
-        print(f"🎧 Raw stats: absmax={absmax:.4f}  rms={rms:.4f}  mean={float(np.mean(audio)):.4f}")
+        print(f"🎧 RMS={rms:.4f}")
 
         if rms < RMS_SILENCE_THRESHOLD:
-            print(f"🟡 Too quiet (RMS<{RMS_SILENCE_THRESHOLD}). Not sending.")
+            print("🟡 Silence gate hit. Ignoring.")
             continue
 
         now = time.time()
         if now - last_sent_time < COOLDOWN_SEC:
-            print(f"🟡 Cooldown active ({COOLDOWN_SEC}s). Not sending.")
+            print("🟡 Cooldown active. Ignoring.")
             continue
 
         wave_48k = resample_to_target(audio, sr)
 
-        spec = make_spectrogram_mode_c(wave_48k)
-        X = spec[tf.newaxis, ...]
+        # 1️⃣ Speaker gate
+        speaker_max, speaker_scores = speaker_score_from_1s(binary_model, wave_48k)
+        print(f"🧑 Speaker scores: {[round(s,3) for s in speaker_scores]} | max={speaker_max:.3f}")
 
-        logits = model.predict(X, verbose=0)[0]
-        probs = softmax_np(logits)
+        if speaker_max < SPEAKER_THRESHOLD:
+            print("⛔ Speaker gate failed. Ignoring.")
+            continue
 
-        best = int(np.argmax(probs))
-        pred_label = LABELS[best]
-        pred_prob = float(probs[best])
+        # 2️⃣ Command prediction
+        best_i, best_p, probs = predict_command(command_model, wave_48k)
+        pred_label = LABELS[best_i]
 
-        simple = MODEL_TO_SIMPLE.get(pred_label, None)
-        esp_cmd = MODEL_TO_ESP32_CMD.get(pred_label, None)
+        print(f"🤖 Command candidate: {pred_label} | prob={best_p:.3f}")
 
-        print("\n🤖 Model label:", pred_label, "| prob:", round(pred_prob, 3))
-        if simple:
-            print("➡️ Simple command:", simple)
+        if best_p < COMMAND_THRESHOLD:
+            print(f"⛔ Command confidence below threshold ({COMMAND_THRESHOLD}). Ignoring.")
+            continue
 
+        # 3️⃣ Send to ESP32
+        esp_cmd = MODEL_TO_ESP32_CMD.get(pred_label)
         if esp_cmd is None:
-            print("🟡 Not a movement command. Not sending.")
+            print("🟡 Not a movement command. Ignoring.")
             continue
 
         ok, resp = send_to_esp32(esp_cmd)
@@ -190,7 +224,7 @@ def main():
             print(f"✅ Sent to ESP32: {esp_cmd} | Response: {resp}")
             last_sent_time = time.time()
         else:
-            print(f"❌ Failed to reach ESP32: {resp}")
+            print(f"❌ ESP32 error: {resp}")
 
 if __name__ == "__main__":
     main()
